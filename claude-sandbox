@@ -230,7 +230,7 @@ run_sandbox() {
   # The proxy sits on the default bridge (internet) and the sandbox's network,
   # where it's reachable as `proxy`: a short name, because a DNS label can't be
   # longer than 63 characters and the container name grows with the folder name.
-  docker run -d --name "$PROXY" --label claude-sandbox \
+  docker run --rm -d --name "$PROXY" --label claude-sandbox \
     -v "$SQUID_DIR/squid.conf":/etc/squid/squid.conf:ro \
     -v "$ALLOWLIST":/etc/squid/allowed-hosts.txt:ro \
     "$PROXY_IMAGE" >/dev/null
