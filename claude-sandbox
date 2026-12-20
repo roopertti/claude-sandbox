@@ -244,6 +244,10 @@ run_sandbox() {
 
   # .git is read-only: hooks or config (core.hooksPath, core.fsmonitor) written
   # from inside would otherwise run on your Mac the next time you use git there.
+  # A symlinked .git, which code in a sandbox can create, is refused: docker
+  # would mount its target, exposing that folder.
+  [[ ! -L "$project/.git" ]] || die "refusing to start: $project/.git is a symlink, possibly made from inside a sandbox. Check it and remove it:
+  ls -l $(printf '%q' "$project/.git")"
   local git_ro=()
   [[ -e "$project/.git" ]] && git_ro=(-v "$project/.git":"$project/.git":ro)
 
