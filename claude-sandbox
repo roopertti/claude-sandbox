@@ -57,7 +57,7 @@ $(printf '%s' "$bad" | cat -v)"
 to_host() {
   local h
   h="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
-  h="${h#*://}"; h="${h%%/*}"; h="${h%%:*}"
+  h="${h#*://}"; h="${h%%[/?#]*}"; h="${h##*@}"; h="${h%%:*}"
   [[ "$h" =~ $HOST_RE ]] || die "not a hostname: $1 (exact hosts only, no wildcards)"
   echo "$h"
 }
