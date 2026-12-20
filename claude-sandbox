@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+# claude-sandbox — run Claude Code in a Colima container whose only way out is an
+# allowlisting Squid proxy. Run it from any project folder. Each run gets its own
+# network and proxy, removed on exit, and each folder its own Claude Code config.
+#
+#   claude-sandbox [claude args...]   start Claude Code in the current folder
+#   claude-sandbox shell              open a bash shell in a sandbox instead
+#   claude-sandbox allow <host>...    allow hosts (a URL works too: its host is used)
+#   claude-sandbox disallow <host>... remove hosts from the allowlist
+#   claude-sandbox hosts              list allowed hosts
+#   claude-sandbox rebuild            rebuild the image (gets latest Claude Code)
+#   claude-sandbox help
+#
+# Everything else is blocked. Allowlist changes apply to sandboxes started afterwards.
+set -euo pipefail
+
+# Find the repo this script lives in, following symlinks (macOS has no readlink -f
+# before 12.3), so the clone can live anywhere.
+resolve_self() {
+  local src="${BASH_SOURCE[0]}" dir
+  while [[ -L "$src" ]]; do
+    dir="$(cd -P "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"
+    [[ "$src" == /* ]] || src="$dir/$src"
+  done
+  cd -P "$(dirname "$src")" && pwd
+}
+
+SANDBOX_HOME="$(resolve_self)"
+IMAGE="claude-sandbox"
+# Pinned by digest (multi-arch index). This is the classic Squid 6.6 image the
+# commands below rely on; the 7.x images run under pebble and lack a plain
+# `squid` binary. To update: docker buildx imagetools inspect ubuntu/squid:<tag>
+PROXY_IMAGE="ubuntu/squid:6.6-24.04_beta@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029"
+SQUID_DIR="$SANDBOX_HOME/squid"
+# Managed with `allow`/`disallow`; git-ignored so `git pull` never touches it.
+ALLOWLIST="$SQUID_DIR/.allowed_hosts"
+DEFAULT_HOSTS="api.anthropic.com"   # all Claude Code needs with a setup-token token
+HOST_RE='^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$'
+
+log() { echo "claude-sandbox: $*" >&2; }
+die() { echo "claude-sandbox: $*" >&2; exit 1; }
+
+# ------------------------------------------------------------ allowlist ---
+
+ensure_allowlist() {
+  [[ -f "$ALLOWLIST" ]] || printf '%s\n' $DEFAULT_HOSTS > "$ALLOWLIST"
+  # In case of a hand edit: squid would read a leading dot as a wildcard, and a
+  # Windows line ending as part of the host, so nothing would match.
+  local bad
+  bad="$(grep -Ev '^[[:space:]]*(#|$)' "$ALLOWLIST" | grep -Ev "$HOST_RE" || true)"
+  [[ -z "$bad" ]] || die "invalid lines in $ALLOWLIST; fix or delete them in an editor (one exact lowercase hostname per line):
+$(printf '%s' "$bad" | cat -v)"
+}
+
+# pypi.org, PyPI.org or https://pypi.org:443/simple/ -> pypi.org
+to_host() {
+  local h
+  h="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  h="${h#*://}"; h="${h%%[/?#]*}"; h="${h##*@}"; h="${h%%:*}"
+  [[ "$h" =~ $HOST_RE ]] || die "not a hostname: $1 (exact hosts only, no wildcards)"
+  echo "$h"
+}
+
+cmd_allow() {
+  [[ $# -ge 1 ]] || die "usage: claude-sandbox allow <host> [host...]"
+  ensure_allowlist
+  # Don't glue a new host onto a hand-edited last line that has no newline.
+  [[ ! -s "$ALLOWLIST" || -z "$(tail -c1 "$ALLOWLIST")" ]] || echo >> "$ALLOWLIST"
+  local arg h
+  for arg in "$@"; do
+    h="$(to_host "$arg")"
+    if grep -qxF -- "$h" "$ALLOWLIST"; then
+      log "$h is already allowed"
+    else
+      printf '%s\n' "$h" >> "$ALLOWLIST"
+      log "allowed $h"
+    fi
+  done
+}
+
+cmd_disallow() {
+  [[ $# -ge 1 ]] || die "usage: claude-sandbox disallow <host> [host...]"
+  ensure_allowlist
+  local arg h tmp
+  for arg in "$@"; do
+    h="$(to_host "$arg")"
+    if grep -qxF -- "$h" "$ALLOWLIST"; then
+      tmp="$(mktemp)"
+      grep -vxF -- "$h" "$ALLOWLIST" > "$tmp" || true
+      cat "$tmp" > "$ALLOWLIST"; rm -f "$tmp"
+      log "removed $h"
+      [[ " $DEFAULT_HOSTS " != *" $h "* ]] || log "warning: Claude Code needs $h to work"
+    else
+      log "$h wasn't allowed"
+    fi
+  done
+}
+
+# ---------------------------------------------------------------- setup ---
+
+ensure_colima() {
+  command -v colima >/dev/null || die "Colima not found. Install with: brew install colima docker"
+  command -v docker >/dev/null || die "docker CLI not found. Install with: brew install docker"
+  if ! colima status >/dev/null 2>&1; then
+    log "starting Colima..."
+    # These flags only take effect when the VM is first created.
+    colima start --vm-type vz --mount-type virtiofs >&2
+  fi
+  # Talk to Colima's engine even if another one (Docker Desktop, OrbStack) is
+  # the docker CLI's current context.
+  export DOCKER_CONTEXT=colima
+}
+
+ensure_image() {
+  local hash current
+  hash=$(shasum -a 256 "$SANDBOX_HOME/Dockerfile" | cut -c1-12)
+  current=$(docker image inspect -f '{{index .Config.Labels "claude-sandbox.hash"}}' "$IMAGE" 2>/dev/null || true)
+  if [[ "$current" != "$hash" ]]; then
+    log "building image (first run or Dockerfile changed)..."
+    build_image
+  fi
+}
+
+build_image() {
+  local hash
+  hash=$(shasum -a 256 "$SANDBOX_HOME/Dockerfile" | cut -c1-12)
+  docker build "$@" --label "claude-sandbox.hash=$hash" -t "$IMAGE" \
+    -f "$SANDBOX_HOME/Dockerfile" "$SANDBOX_HOME" >&2
+}
+
+# The token is never written to disk. It comes from CLAUDE_CODE_OAUTH_TOKEN if
+# you set it (e.g. from a password manager), otherwise it's asked for each run.
+get_token() {
+  if [[ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]]; then
+    [[ -t 0 ]] || die "no token: set CLAUDE_CODE_OAUTH_TOKEN or run from a terminal"
+    read -rsp "Claude Code token (sk-ant-oat01-...): " CLAUDE_CODE_OAUTH_TOKEN; echo >&2
+  fi
+  [[ "$CLAUDE_CODE_OAUTH_TOKEN" == sk-ant-oat* ]] \
+    || die "that doesn't look like a token from 'claude setup-token'"
+  # Exported, and passed below by name only, so it never shows up in `ps`.
+  export CLAUDE_CODE_OAUTH_TOKEN
+}
+
+# ------------------------------------------------------------------ run ---
+
+project_dir() {
+  local dir home
+  dir="$(pwd -P)"
+  # Resolved like dir, so a symlinked home folder still matches.
+  home="$(cd -P "$HOME" && pwd)"
+  [[ "$dir" != "/" && "$dir" != "$home" ]] \
+    || die "refusing to share $dir; cd into a project folder first"
+  # Code in the sandbox could otherwise rewrite this script, squid.conf or the
+  # allowlist, and the next run would use them on your Mac.
+  [[ "$dir" != "$SANDBOX_HOME" && "$dir" != "$SANDBOX_HOME"/* && "$SANDBOX_HOME" != "$dir"/* ]] \
+    || die "refusing to share $dir: it overlaps claude-sandbox itself ($SANDBOX_HOME)"
+  # docker's -v splits on ':', so such a path would mount the wrong folder.
+  [[ "$dir" != *:* ]] || die "can't share $dir: docker can't mount paths that contain ':'"
+  [[ "$dir" == "$home"/* ]] \
+    || log "warning: $dir is outside your home folder; Colima only shares your home folder by default"
+  echo "$dir"
+}
+
+# Names for this folder's sandbox, proxy, network and config volume. The hash of
+# the full path keeps two folders with the same name apart.
+NAME="" PROXY="" NET=""
+
+cleanup() {
+  # Best effort: no step may stop the ones after it (with the terminal gone,
+  # even writing a message fails).
+  set +e
+  # Read what was refused while the proxy still exists, but report it last.
+  local denied
+  denied="$(docker exec "$PROXY" cat /var/log/squid/access.log 2>/dev/null \
+    | awk '/DENIED/ { h = $7; sub(/^[a-z]+:\/\//, "", h); sub(/[\/:].*/, "", h); print h }' \
+    | sort -u)"
+  # The sandbox too: if the terminal closed, it may still be running detached.
+  docker rm -f "$NAME" "$PROXY" >/dev/null 2>&1
+  docker network rm "$NET" >/dev/null 2>&1
+  [[ -z "$denied" ]] || log "blocked during this session (allow with: claude-sandbox allow <host>):
+$denied"
+}
+
+# Ready once port 3128 accepts connections; `squid -k check` can pass earlier.
+wait_for_proxy() {
+  local i
+  for i in {1..30}; do
+    docker exec "$PROXY" bash -c 'echo > /dev/tcp/127.0.0.1/3128' >/dev/null 2>&1 && return 0
+    sleep 0.5
+  done
+  docker logs "$PROXY" 2>&1 | tail -n 20 >&2
+  die "the proxy didn't start (its log is above)"
+}
+
+running() { [[ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" == "true" ]]; }
+
+run_sandbox() {
+  local project slug tty
+  project="$(project_dir)"
+  slug="$(basename "$project")"
+  slug="${slug//[^a-zA-Z0-9_.-]/-}"
+  NAME="claude-sandbox-$slug-$(printf '%s' "$project" | shasum -a 256 | cut -c1-8)"
+  PROXY="$NAME-proxy"
+  NET="$NAME-net"
+
+  # A fresh internal network shared only with a fresh proxy: the sandbox's only
+  # way out, and no other sandbox is on it. Its name also stops a second run in
+  # this folder, best effort only (see Limitations in the README).
+  local net_args=(--internal --label claude-sandbox --label "claude-sandbox.pid=$$" "$NET")
+  if ! docker network create "${net_args[@]}" >/dev/null 2>&1; then
+    local pid
+    pid="$(docker network inspect -f '{{index .Labels "claude-sandbox.pid"}}' "$NET" 2>/dev/null || true)"
+    if { [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; } || running "$NAME"; then
+      die "a sandbox is already running for this folder. If it isn't, clear it with:
+  docker rm -f $NAME $PROXY; docker network rm $NET"
+    fi
+    # Left behind by a run that was killed, or a VM that stopped, before cleanup.
+    docker rm -f "$NAME" "$PROXY" >/dev/null 2>&1 || true
+    docker network rm "$NET" >/dev/null 2>&1 || true
+    docker network create "${net_args[@]}" >/dev/null
+  fi
+
+  # Only now, so a run that lost the race never cleans up the winner's things.
+  trap cleanup EXIT
+  trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+  # Stale containers can outlive their network (e.g. after a VM crash).
+  docker rm -f "$NAME" "$PROXY" >/dev/null 2>&1 || true
+
+  # The proxy sits on the default bridge (internet) and the sandbox's network,
+  # where it's reachable as `proxy`: a short name, because a DNS label can't be
+  # longer than 63 characters and the container name grows with the folder name.
+  docker run --rm -d --name "$PROXY" --label claude-sandbox \
+    -v "$SQUID_DIR/squid.conf":/etc/squid/squid.conf:ro \
+    -v "$ALLOWLIST":/etc/squid/allowed-hosts.txt:ro \
+    "$PROXY_IMAGE" >/dev/null
+  docker network connect --alias proxy "$NET" "$PROXY"
+  wait_for_proxy
+
+  # Claude Code's config and history persist per folder, so `--continue` works,
+  # and nothing written from one project's sandbox reaches another's.
+  docker volume create --label claude-sandbox --label "claude-sandbox.project=$project" \
+    "$NAME-config" >/dev/null
+
+  # .git is read-only: hooks or config (core.hooksPath, core.fsmonitor) written
+  # from inside would otherwise run on your Mac the next time you use git there.
+  # A symlinked .git, which code in a sandbox can create, is refused: docker
+  # would mount its target, exposing that folder.
+  [[ ! -L "$project/.git" ]] || die "refusing to start: $project/.git is a symlink, possibly made from inside a sandbox. Check it and remove it:
+  ls -l $(printf '%q' "$project/.git")"
+  local git_ro=()
+  [[ -e "$project/.git" ]] && git_ro=(-v "$project/.git":"$project/.git":ro)
+
+  local token_env=()
+  [[ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]] && token_env=(-e CLAUDE_CODE_OAUTH_TOKEN)
+
+  local proxy_url="http://proxy:3128"
+  tty=(-i); [[ -t 0 && -t 1 ]] && tty=(-it)
+
+  # The project is mounted at the same path as on your Mac, so Claude Code
+  # keeps its history per project. Not exec'd, so cleanup runs afterwards.
+  docker run --rm "${tty[@]}" \
+    --name "$NAME" \
+    --network "$NET" \
+    --cap-drop=ALL \
+    --security-opt no-new-privileges \
+    ${token_env[@]+"${token_env[@]}"} \
+    -e "HTTPS_PROXY=$proxy_url" -e "HTTP_PROXY=$proxy_url" \
+    -e "https_proxy=$proxy_url" -e "http_proxy=$proxy_url" \
+    -e "NO_PROXY=localhost,127.0.0.1" -e "no_proxy=localhost,127.0.0.1" \
+    -e CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+    -v "$project":"$project" -w "$project" \
+    ${git_ro[@]+"${git_ro[@]}"} \
+    -v "$NAME-config":/home/node/.claude \
+    "$IMAGE" "$@"
+}
+
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; }
+
+case "${1:-}" in
+  help|-h|--help) usage ;;
+  allow)    shift; cmd_allow "$@" ;;
+  disallow) shift; cmd_disallow "$@" ;;
+  hosts)    ensure_allowlist; grep -Ev '^[[:space:]]*(#|$)' "$ALLOWLIST" || true ;;
+  rebuild)  ensure_colima; log "rebuilding with latest Claude Code..."; build_image --pull --no-cache ;;
+  shell)    shift; ensure_allowlist; ensure_colima; ensure_image; run_sandbox bash "$@" ;;
+  *)        get_token; ensure_allowlist; ensure_colima; ensure_image; run_sandbox claude "$@" ;;
+esac

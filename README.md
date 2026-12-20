@@ -97,7 +97,8 @@ automatically.
   refused, so code inside can't change the script, `squid.conf` or the allowlist.
 - The project's `.git` is mounted read-only, so code inside can't plant git hooks
   or config that would run on your Mac. Claude can read history and diffs but
-  can't commit; commit from your Mac.
+  can't commit; commit from your Mac. A `.git` that is a symlink is refused,
+  since mounting it would expose the folder it points to.
 - Each sandbox has its own internal Docker network and its own proxy, which is its
   only route out. Sandboxes can't reach each other.
 - Each project folder has its own Docker volume for Claude Code's settings and
@@ -119,6 +120,9 @@ automatically.
   up outside names. Older engines forward those lookups, which code in the
   sandbox could use to leak data in hostnames (`<data>.attacker.example`). Check
   with `docker version` if you're unsure.
+- One sandbox per folder is enforced on a best-effort basis only. Two runs
+  started in the same folder at the same moment can both start and remove each
+  other's containers, killing a session. This doesn't widen network access.
 
 ## Troubleshooting
 
@@ -131,6 +135,10 @@ automatically.
 - **"refusing to share ... it overlaps claude-sandbox itself":** you ran it from
   the clone, a folder inside it, or a folder above it. Run it from the project
   folder, or move the clone (e.g. to `~/.claude-sandbox`).
+- **"refusing to start: ... .git is a symlink":** a real checkout never has one,
+  so code in an earlier sandbox may have created it. Check where it points with
+  the `ls -l` command the message shows, then remove it (`rm .git` removes only
+  the link).
 - **You also have Docker Desktop or OrbStack:** that's fine. claude-sandbox always
   uses Colima's engine (`DOCKER_CONTEXT=colima`), whatever your current Docker
   context is.
