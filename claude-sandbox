@@ -205,8 +205,8 @@ run_sandbox() {
   NET="$NAME-net"
 
   # A fresh internal network shared only with a fresh proxy: the sandbox's only
-  # way out, and no other sandbox is on it. Creating it doubles as a per-folder
-  # lock, since only one run can create a network with this name.
+  # way out, and no other sandbox is on it. Its name also stops a second run in
+  # this folder, best effort only (see Limitations in the README).
   local net_args=(--internal --label claude-sandbox --label "claude-sandbox.pid=$$" "$NET")
   if ! docker network create "${net_args[@]}" >/dev/null 2>&1; then
     local pid

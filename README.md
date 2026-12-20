@@ -119,6 +119,9 @@ automatically.
   up outside names. Older engines forward those lookups, which code in the
   sandbox could use to leak data in hostnames (`<data>.attacker.example`). Check
   with `docker version` if you're unsure.
+- One sandbox per folder is enforced on a best-effort basis only. Two runs
+  started in the same folder at the same moment can both start and remove each
+  other's containers, killing a session. This doesn't widen network access.
 
 ## Troubleshooting
 
